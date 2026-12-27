@@ -41,6 +41,8 @@ ai = AsyncOpenAI(
     }
 )
 
+print("AI API ADDRESS:", ai.base_url)
+
 dp = Dispatcher()
 router = Router()
 
