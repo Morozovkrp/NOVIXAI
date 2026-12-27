@@ -1,41 +1,52 @@
 
 import asyncio
 import os
-import time
 import sqlite3
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
-from ddgs import DDGS
-
-from aiogram import Bot, Dispatcher, Router, F
-from aiogram.filters import CommandStart, Command
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
 from aiogram.types import (
     Message,
-    LabeledPrice,
     ReplyKeyboardMarkup,
     KeyboardButton,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton
+    LabeledPrice,
+    PreCheckoutQuery,
 )
-from aiogram.enums import ChatAction
-
+from aiogram.client.default import DefaultBotProperties
 from openai import AsyncOpenAI
+from ddgs import DDGS
 
 
 # =========================
-# CONFIG
+# НАСТРОЙКИ
 # =========================
 
-TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY")
 
-if not TOKEN or not OPENROUTER_KEY:
-    raise RuntimeError(
-        "BOT_TOKEN или OPENROUTER_API_KEY не найдены"
-    )
+if not BOT_TOKEN:
+    raise RuntimeError("Не найдена переменная BOT_TOKEN")
 
-bot = Bot(token=TOKEN)
+if not OPENROUTER_KEY:
+    raise RuntimeError("Не найдена переменная OPENROUTER_API_KEY")
+
+LOCAL_TZ = ZoneInfo("Asia/Almaty")
+
+FREE_LIMIT = 10
+PREMIUM_LIMIT = 300
+PREMIUM_PRICE = 199
+PREMIUM_DAYS = 30
+
+MODEL = "openrouter/free"
+
+bot = Bot(
+    token=BOT_TOKEN,
+    default=DefaultBotProperties(parse_mode="HTML")
+)
+
+dp = Dispatcher()
 
 ai = AsyncOpenAI(
     api_key=OPENROUTER_KEY,
@@ -46,22 +57,9 @@ ai = AsyncOpenAI(
     }
 )
 
-dp = Dispatcher()
-router = Router()
-
-MODEL = "openrouter/free"
-
-PRICE = 199
-MONTH = 2592000
-
-FREE_LIMIT = 10
-PREMIUM_LIMIT = 300
-
-LOCAL_TZ = ZoneInfo("Asia/Almaty")
-
 
 # =========================
-# DATABASE
+# БАЗА ДАННЫХ
 # =========================
 
 db = sqlite3.connect("novix.db")
@@ -71,339 +69,354 @@ db.execute("""
 CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY,
     username TEXT,
-    requests INTEGER DEFAULT 0
+    requests INTEGER DEFAULT 0,
+    requests_today INTEGER DEFAULT 0,
+    requests_date TEXT,
+    premium_until TEXT
 )
 """)
-
-columns = [
-    row["name"]
-    for row in db.execute("PRAGMA table_info(users)")
-]
-
-if "premium_until" not in columns:
-    db.execute(
-        "ALTER TABLE users ADD COLUMN premium_until INTEGER DEFAULT 0"
-    )
-
-if "requests_today" not in columns:
-    db.execute(
-        "ALTER TABLE users ADD COLUMN requests_today INTEGER DEFAULT 0"
-    )
-
-if "requests_date" not in columns:
-    db.execute(
-        "ALTER TABLE users ADD COLUMN requests_date TEXT DEFAULT ''"
-    )
-
-if "last_charge_id" not in columns:
-    db.execute(
-        "ALTER TABLE users ADD COLUMN last_charge_id TEXT DEFAULT ''"
-    )
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS payments (
     charge_id TEXT PRIMARY KEY,
     user_id INTEGER,
     amount INTEGER,
-    paid_at INTEGER
+    paid_at TEXT
 )
 """)
 
 db.commit()
 
+histories = {}
+
+
+def get_user(user_id, username=None):
+    user = db.execute(
+        "SELECT * FROM users WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+
+    if not user:
+        db.execute("""
+            INSERT INTO users (user_id, username, requests,
+            requests_today, requests_date)
+            VALUES (?, ?, 0, 0, ?)
+        """, (
+            user_id,
+            username,
+            date.today().isoformat()
+        ))
+        db.commit()
+
+        user = db.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+    elif username != user["username"]:
+        db.execute(
+            "UPDATE users SET username = ? WHERE user_id = ?",
+            (username, user_id)
+        )
+        db.commit()
+
+        user = db.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+    return user
+
+
+def is_premium(user):
+    if not user["premium_until"]:
+        return False
+
+    try:
+        until = datetime.fromisoformat(user["premium_until"])
+        return until > datetime.now(LOCAL_TZ)
+    except Exception:
+        return False
+
+
+def get_limit(user):
+    return PREMIUM_LIMIT if is_premium(user) else FREE_LIMIT
+
+
+def update_daily_counter(user_id):
+    today = datetime.now(LOCAL_TZ).date().isoformat()
+
+    user = db.execute(
+        "SELECT * FROM users WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+
+    if user["requests_date"] != today:
+        db.execute("""
+            UPDATE users
+            SET requests_today = 0, requests_date = ?
+            WHERE user_id = ?
+        """, (today, user_id))
+        db.commit()
+
+
+def can_use(user_id):
+    user = db.execute(
+        "SELECT * FROM users WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+
+    update_daily_counter(user_id)
+
+    user = db.execute(
+        "SELECT * FROM users WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+
+    return user["requests_today"] < get_limit(user)
+
+
+def count_request(user_id):
+    db.execute("""
+        UPDATE users
+        SET requests = requests + 1,
+            requests_today = requests_today + 1
+        WHERE user_id = ?
+    """, (user_id,))
+    db.commit()
+
 
 # =========================
-# KEYBOARDS
+# КЛАВИАТУРА
 # =========================
 
-keyboard = ReplyKeyboardMarkup(
+main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🤖 AI-чат")],
         [
-            KeyboardButton(text="👤 Мой профиль"),
-            KeyboardButton(text="💎 Premium")
+            KeyboardButton(text="🤖 AI-чат"),
+            KeyboardButton(text="👤 Мой профиль")
         ],
-        [KeyboardButton(text="ℹ️ О боте")]
+        [
+            KeyboardButton(text="💎 Premium"),
+            KeyboardButton(text="ℹ️ О боте")
+        ]
     ],
     resize_keyboard=True
 )
 
 
-# История переписки
-histories = {}
-
-
 # =========================
-# DATE AND TIME
+# ДАТА И ВРЕМЯ
 # =========================
 
 def current_datetime():
-    now = datetime.now(LOCAL_TZ)
+    return datetime.now(LOCAL_TZ).strftime("%d.%m.%Y %H:%M")
 
-    return now.strftime(
-        "%d.%m.%Y, %H:%M:%S"
+
+def date_answer(text):
+    normalized = " ".join(
+        text.lower().replace("ё", "е").split()
     )
 
+    year_phrases = [
+        "какой сейчас год",
+        "какой год сейчас",
+        "сейчас какой год",
+        "какой сегодня год",
+        "текущий год",
+        "сколько сейчас год",
+        "сейчас год какой"
+    ]
 
-def current_date():
-    return datetime.now(LOCAL_TZ).date().isoformat()
+    date_phrases = [
+        "какое сегодня число",
+        "какая сегодня дата",
+        "сегодняшняя дата",
+        "какое сегодня дата",
+        "сегодня какое число",
+        "какое число сегодня"
+    ]
+
+    time_phrases = [
+        "который сейчас час",
+        "сколько сейчас времени",
+        "какое сейчас время",
+        "текущее время"
+    ]
+
+    now = datetime.now(LOCAL_TZ)
+
+    if any(x in normalized for x in year_phrases):
+        return f"Сейчас {now.year} год."
+
+    if any(x in normalized for x in date_phrases):
+        return (
+            f"Сегодня {now.strftime('%d.%m.%Y')}."
+        )
+
+    if any(x in normalized for x in time_phrases):
+        return (
+            f"Сейчас {now.strftime('%H:%M')} "
+            f"(время Алматы)."
+        )
+
+    return None
 
 
 # =========================
-# FREE WEB SEARCH
+# БЕСПЛАТНЫЙ ПОИСК
 # =========================
 
 def search_sync(query):
     try:
-        with DDGS(timeout=12) as search:
-            results = search.text(
+        with DDGS() as ddgs:
+            results = list(ddgs.text(
                 query,
                 region="ru-ru",
-                safesearch="moderate",
-                max_results=5,
-                backend="auto"
-            )
-
-        return results or []
-
-    except Exception as e:
-        print("WEB SEARCH ERROR:", e)
-        return []
-
-
-async def web_search(query):
-    try:
-        results = await asyncio.wait_for(
-            asyncio.to_thread(search_sync, query),
-            timeout=18
-        )
+                max_results=5
+            ))
 
         formatted = []
 
-        for item in results[:5]:
+        for item in results:
             title = item.get("title", "")
+            body = item.get("body", "")
             url = item.get("href", "")
-            description = item.get("body", "")
 
-            if not url:
-                continue
+            formatted.append(
+                f"Заголовок: {title}\n"
+                f"Информация: {body}\n"
+                f"Ссылка: {url}"
+            )
 
-            formatted.append({
-                "title": title,
-                "url": url,
-                "description": description
-            })
-
-        return formatted
+        return "\n\n".join(formatted)
 
     except Exception as e:
-        print("SEARCH ERROR:", e)
-        return []
-
-
-def format_search_results(results):
-    if not results:
-        return "Актуальные результаты поиска не получены."
-
-    output = []
-
-    for number, item in enumerate(results, 1):
-        output.append(
-            f"{number}. {item['title']}\n"
-            f"Ссылка: {item['url']}\n"
-            f"Описание: {item['description']}"
-        )
-
-    return "\n\n".join(output)
-
-
-def format_sources(results):
-    if not results:
+        print("SEARCH ERROR:", repr(e))
         return ""
 
-    lines = ["\n\n🔎 ИСТОЧНИКИ:"]
 
-    for item in results:
-        lines.append(
-            f"\n• {item['title']}\n{item['url']}"
-        )
+async def web_search(query):
+    return await asyncio.to_thread(search_sync, query)
 
-    return "\n".join(lines)
+
+def needs_search(text):
+    words = [
+        "сейчас", "сегодня", "последние новости",
+        "актуально", "вышла", "вышел", "вышло",
+        "когда выйдет", "дата выхода", "новости",
+        "курс", "цена", "обновление", "последний",
+        "2026", "gta 6", "gta vi"
+    ]
+
+    lower = text.lower()
+    return any(word in lower for word in words)
 
 
 # =========================
-# SYSTEM PROMPT
+# СИСТЕМНЫЙ ПРОМПТ
 # =========================
 
-def get_system_prompt(search_results):
-    return f"""
-Ты NOVIX AI — современный интеллектуальный помощник.
+def get_system_prompt(search_results=""):
+    now = current_datetime()
 
-ТЕКУЩАЯ ДАТА И ВРЕМЯ:
-{current_datetime()}
+    prompt = f"""
+Ты — NOVIX AI, умный и дружелюбный ИИ-помощник.
+
+Текущая дата и время: {now}.
 Часовой пояс: Asia/Almaty.
 
-ТВОИ ПРАВИЛА:
+Правила:
+1. Отвечай на русском языке, если пользователь пишет по-русски.
+2. Не выдумывай факты, даты, события и источники.
+3. Если не знаешь ответ, честно скажи об этом.
+4. Для актуальной информации используй предоставленные результаты поиска.
+5. Не выдавай старую информацию за актуальную.
+6. Пиши понятно и по существу.
+7. Помогай с программированием, учебой, играми,
+   технологиями и повседневными вопросами.
+8. Не утверждай, что ты ChatGPT от OpenAI.
+9. Ты — NOVIX AI.
 
-1. Отвечай точно, понятно и естественно.
-2. Общайся как ChatGPT, а не как робот.
-3. Отвечай на языке пользователя.
-4. Учитывай предыдущие сообщения в диалоге.
-5. Не соглашайся с пользователем, если он сообщает
-   заведомо неправильную информацию.
-6. Не выдумывай новости, даты, факты и источники.
-7. Если не знаешь ответа, честно скажи об этом.
-8. Используй текущую дату из этого системного сообщения.
-9. Не называй старую информацию актуальной.
-10. Если вопрос требует актуальных сведений,
-    используй результаты интернет-поиска ниже.
-11. Если источники противоречат друг другу,
-    сообщи об этом.
-12. Если информация не подтверждена,
-    не представляй её как установленный факт.
-13. Не утверждай, что выполнил действие,
-    если фактически этого не делал.
-14. Пиши грамотно, без лишней воды.
-15. Можешь помогать с программированием,
-    математикой, учёбой, текстами и идеями.
-
-ИНТЕРНЕТ-ПОИСК:
-
-Ниже находятся результаты поиска в интернете.
-Используй их как дополнительные источники информации.
-
-{format_search_results(search_results)}
-
-Если результаты поиска отсутствуют,
-не придумывай сведения о текущих событиях.
-
-При использовании результатов указывай,
-на каких источниках основан ответ.
-
-Ты — NOVIX AI.
 """
 
+    if search_results:
+        prompt += f"""
 
-# =========================
-# USER FUNCTIONS
-# =========================
+РЕЗУЛЬТАТЫ ИНТЕРНЕТ-ПОИСКА:
 
-def get_user(user_id):
-    return db.execute(
-        "SELECT * FROM users WHERE user_id = ?",
-        (user_id,)
-    ).fetchone()
+{search_results}
 
+Используй найденные материалы для ответа.
+Не придумывай сведения, которых нет в результатах.
+Если источники противоречат друг другу, сообщи об этом.
+В конце ответа укажи ссылки на использованные источники.
+"""
 
-def register_user(user_id, username):
-    db.execute("""
-        INSERT OR IGNORE INTO users (user_id, username)
-        VALUES (?, ?)
-    """, (user_id, username))
-
-    db.execute("""
-        UPDATE users
-        SET username = ?
-        WHERE user_id = ?
-    """, (username, user_id))
-
-    db.commit()
-
-
-def is_premium(user):
-    return bool(
-        user and user["premium_until"] > int(time.time())
-    )
-
-
-def get_remaining(user):
-    limit = (
-        PREMIUM_LIMIT
-        if is_premium(user)
-        else FREE_LIMIT
-    )
-
-    return max(
-        0,
-        limit - user["requests_today"]
-    )
-
-
-def reset_daily_limit(user_id):
-    today = current_date()
-
-    db.execute("""
-        UPDATE users
-        SET requests_today = 0,
-            requests_date = ?
-        WHERE user_id = ?
-        AND requests_date != ?
-    """, (today, user_id, today))
-
-    db.commit()
+    return prompt
 
 
 # =========================
 # START
 # =========================
 
-@router.message(CommandStart())
+@dp.message(Command("start"))
 async def start(message: Message):
-    register_user(
+    get_user(
         message.from_user.id,
         message.from_user.username
     )
 
+    histories[message.from_user.id] = []
+
     await message.answer(
-        "🚀 ДОБРО ПОЖАЛОВАТЬ В NOVIX AI!\n\n"
-        "Твой персональный искусственный интеллект.\n\n"
-        "🤖 Умный AI-чат.\n"
-        "🔎 Поиск информации в интернете.\n"
-        "✍️ Создание текстов.\n"
-        "💡 Помощь и новые идеи.\n\n"
-        "Выбирай нужный раздел 👇",
-        reply_markup=keyboard
+        "🚀 <b>Добро пожаловать в NOVIX AI!</b>\n\n"
+        "Твой персональный ИИ-помощник.\n\n"
+        "🤖 Общайся с искусственным интеллектом.\n"
+        "🔎 Получай информацию с помощью поиска.\n"
+        "💎 Открывай дополнительные возможности Premium.\n\n"
+        "Выбери нужный раздел ниже.",
+        reply_markup=main_keyboard
     )
 
 
 # =========================
-# PROFILE
+# ПРОФИЛЬ
 # =========================
 
-@router.message(lambda m: m.text == "👤 Мой профиль")
+@dp.message(Command("profile"))
+@dp.message(F.text == "👤 Мой профиль")
 async def profile(message: Message):
-    user_id = message.from_user.id
-
-    register_user(
-        user_id,
+    user = get_user(
+        message.from_user.id,
         message.from_user.username
     )
 
-    reset_daily_limit(user_id)
+    update_daily_counter(message.from_user.id)
 
-    user = get_user(user_id)
+    user = db.execute(
+        "SELECT * FROM users WHERE user_id = ?",
+        (message.from_user.id,)
+    ).fetchone()
 
     premium = is_premium(user)
+    limit = get_limit(user)
 
-    limit = (
-        PREMIUM_LIMIT
-        if premium
-        else FREE_LIMIT
-    )
-
-    status = (
-        "💎 PREMIUM"
-        if premium
-        else "FREE"
-    )
+    if premium:
+        until = datetime.fromisoformat(
+            user["premium_until"]
+        ).strftime("%d.%m.%Y")
+        status = f"💎 Premium до {until}"
+    else:
+        status = "🆓 Бесплатный тариф"
 
     await message.answer(
-        "👤 МОЙ ПРОФИЛЬ\n\n"
-        f"🆔 ID: {user_id}\n"
-        f"💎 Подписка: {status}\n"
-        f"🤖 Всего запросов: {user['requests']}\n"
+        "👤 <b>ТВОЙ ПРОФИЛЬ NOVIX AI</b>\n\n"
+        f"🆔 ID: <code>{message.from_user.id}</code>\n"
+        f"📛 Имя: {message.from_user.first_name}\n"
+        f"⭐ Статус: {status}\n\n"
+        f"📨 Всего запросов: {user['requests']}\n"
         f"📊 Сегодня: {user['requests_today']}/{limit}\n"
-        f"⚡ Осталось: {get_remaining(user)}"
     )
 
 
@@ -411,294 +424,196 @@ async def profile(message: Message):
 # PREMIUM
 # =========================
 
-@router.message(lambda m: m.text == "💎 Premium")
+@dp.message(Command("premium"))
+@dp.message(F.text == "💎 Premium")
 async def premium(message: Message):
-    register_user(
+    user = get_user(
         message.from_user.id,
         message.from_user.username
     )
 
-    user = get_user(message.from_user.id)
-
     if is_premium(user):
-        until = datetime.fromtimestamp(
-            user["premium_until"],
-            LOCAL_TZ
-        ).date()
+        until = datetime.fromisoformat(
+            user["premium_until"]
+        ).strftime("%d.%m.%Y")
 
         await message.answer(
-            "💎 ТВОЙ NOVIX AI PREMIUM АКТИВЕН!\n\n"
-            f"📅 Действует до: {until}\n"
-            "🚀 До 300 запросов в день.\n\n"
-            "Для отмены автопродления используй "
-            "/cancelpremium"
+            "💎 <b>У тебя уже активен Premium!</b>\n\n"
+            f"Действует до: {until}\n"
+            f"Лимит: {PREMIUM_LIMIT} запросов в день.\n\n"
+            "Для отмены автопродления используй /cancelpremium"
         )
         return
 
-    buttons = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="💎 Купить Premium — 199 ⭐",
-                    callback_data="buy_premium"
-                )
-            ]
+    await message.answer(
+        "💎 <b>NOVIX AI PREMIUM</b>\n\n"
+        "Преимущества:\n"
+        "⚡ До 300 запросов в день.\n"
+        "🤖 Расширенные возможности AI.\n"
+        "🔎 Поиск актуальной информации.\n\n"
+        f"💰 Стоимость: {PREMIUM_PRICE} ⭐\n"
+        f"📅 Срок действия: {PREMIUM_DAYS} дней.\n\n"
+        "Нажми /buy для оформления Premium."
+    )
+
+
+@dp.message(Command("buy"))
+async def buy(message: Message):
+    user = get_user(
+        message.from_user.id,
+        message.from_user.username
+    )
+
+    if is_premium(user):
+        await message.answer(
+            "💎 Premium у тебя уже активен."
+        )
+        return
+
+    await bot.send_invoice(
+        chat_id=message.chat.id,
+        title="NOVIX AI PREMIUM",
+        description="Premium-подписка на 30 дней.",
+        payload=f"novix_premium_{message.from_user.id}",
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label="NOVIX AI PREMIUM",
+                amount=PREMIUM_PRICE
+            )
         ]
     )
 
-    await message.answer(
-        "💎 NOVIX AI PREMIUM\n\n"
-        "Преимущества:\n\n"
-        "🚀 До 300 запросов в день\n"
-        "⚡ Расширенные возможности AI\n"
-        "🔎 Поиск актуальной информации\n"
-        "✨ Больше возможностей\n\n"
-        "💰 Цена: 199 Telegram Stars\n"
-        "📅 Срок: 30 дней\n\n"
-        "Подписка автоматически продлевается. "
-        "Отменить продление можно командой "
-        "/cancelpremium.",
-        reply_markup=buttons
-    )
 
-
-# =========================
-# PAYMENT LINK
-# =========================
-
-@router.callback_query(F.data == "buy_premium")
-async def buy_premium(callback):
-    user_id = callback.from_user.id
-
-    try:
-        link = await bot.create_invoice_link(
-            title="NOVIX AI PREMIUM",
-            description="Premium-подписка на 30 дней",
-            payload=f"novix_premium:{user_id}",
-            provider_token="",
-            currency="XTR",
-            prices=[
-                LabeledPrice(
-                    label="NOVIX AI PREMIUM",
-                    amount=PRICE
-                )
-            ],
-            subscription_period=MONTH
-        )
-
-        buttons = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="Оплатить 199 ⭐",
-                        url=link
-                    )
-                ]
-            ]
-        )
-
-        await callback.message.answer(
-            "💎 Счёт NOVIX AI PREMIUM готов!",
-            reply_markup=buttons
-        )
-
-        await callback.answer()
-
-    except Exception as e:
-        print("PAYMENT LINK ERROR:", e)
-
-        await callback.answer(
-            "Ошибка создания счёта. Попробуй позже.",
-            show_alert=True
-        )
-
-
-# =========================
-# PAYMENT VERIFICATION
-# =========================
-
-@router.pre_checkout_query()
-async def pre_checkout(query):
-    expected = f"novix_premium:{query.from_user.id}"
-
-    if (
-        query.invoice_payload != expected
-        or query.currency != "XTR"
-        or query.total_amount != PRICE
-    ):
-        await query.answer(
-            ok=False,
-            error_message="Ошибка оплаты. Создай новый счёт."
-        )
-        return
-
+@dp.pre_checkout_query()
+async def pre_checkout(query: PreCheckoutQuery):
     await query.answer(ok=True)
 
 
-# =========================
-# SUCCESSFUL PAYMENT
-# =========================
-
-@router.message(F.successful_payment)
+@dp.message(F.successful_payment)
 async def successful_payment(message: Message):
     payment = message.successful_payment
     user_id = message.from_user.id
-
-    if (
-        payment.currency != "XTR"
-        or payment.total_amount != PRICE
-        or payment.invoice_payload != f"novix_premium:{user_id}"
-    ):
-        await message.answer(
-            "⚠️ Платёж не прошёл проверку. "
-            "Обратись в поддержку."
-        )
-        return
-
     charge_id = payment.telegram_payment_charge_id
 
-    try:
-        expiration = payment.subscription_expiration_date
+    existing = db.execute(
+        "SELECT charge_id FROM payments WHERE charge_id = ?",
+        (charge_id,)
+    ).fetchone()
 
-        if not expiration:
-            expiration = int(time.time()) + MONTH
-
-        register_user(
-            user_id,
-            message.from_user.username
-        )
-
-        result = db.execute("""
-            INSERT OR IGNORE INTO payments
-            (charge_id, user_id, amount, paid_at)
-            VALUES (?, ?, ?, ?)
-        """, (
-            charge_id,
-            user_id,
-            PRICE,
-            int(time.time())
-        ))
-
-        if result.rowcount == 0:
-            await message.answer(
-                "Этот платёж уже обработан."
-            )
-            return
-
-        db.execute("""
-            UPDATE users
-            SET premium_until = ?,
-                last_charge_id = ?
-            WHERE user_id = ?
-        """, (
-            expiration,
-            charge_id,
-            user_id
-        ))
-
-        db.commit()
-
+    if existing:
         await message.answer(
-            "🎉 ПОЗДРАВЛЯЕМ!\n\n"
-            "💎 NOVIX AI PREMIUM АКТИВИРОВАН!\n\n"
-            "🚀 До 300 запросов в день.\n"
-            "⚡ Расширенные возможности AI.\n\n"
-            "Спасибо за поддержку NOVIX AI!"
-        )
-
-    except Exception as e:
-        db.rollback()
-
-        print("PAYMENT ERROR:", e)
-
-        await message.answer(
-            "Платёж получен, но возникла ошибка активации. "
-            "Обратись в поддержку."
-        )
-
-
-# =========================
-# CANCEL SUBSCRIPTION
-# =========================
-
-@router.message(Command("cancelpremium"))
-async def cancel_premium(message: Message):
-    user = get_user(message.from_user.id)
-
-    if not user or not user["last_charge_id"]:
-        await message.answer(
-            "Информация об активной подписке не найдена."
+            "Этот платёж уже был обработан."
         )
         return
 
-    try:
-        await bot.edit_user_star_subscription(
-            user_id=message.from_user.id,
-            telegram_payment_charge_id=user["last_charge_id"],
-            is_canceled=True
-        )
+    user = get_user(
+        user_id,
+        message.from_user.username
+    )
 
-        await message.answer(
-            "✅ Автопродление отменено.\n\n"
-            "Оплаченный Premium останется доступен "
-            "до окончания срока подписки."
-        )
+    now = datetime.now(LOCAL_TZ)
 
-    except Exception as e:
-        print("CANCEL ERROR:", e)
-
-        await message.answer(
-            "Не удалось отменить автопродление. "
-            "Попробуй позже."
+    if is_premium(user):
+        current_until = datetime.fromisoformat(
+            user["premium_until"]
         )
+        start = max(now, current_until)
+    else:
+        start = now
+
+    new_until = start + timedelta(days=PREMIUM_DAYS)
+
+    db.execute("""
+        UPDATE users
+        SET premium_until = ?
+        WHERE user_id = ?
+    """, (
+        new_until.isoformat(),
+        user_id
+    ))
+
+    db.execute("""
+        INSERT INTO payments (charge_id, user_id, amount, paid_at)
+        VALUES (?, ?, ?, ?)
+    """, (
+        charge_id,
+        user_id,
+        payment.total_amount,
+        now.isoformat()
+    ))
+
+    db.commit()
+
+    await message.answer(
+        "🎉 <b>Оплата успешно прошла!</b>\n\n"
+        "💎 NOVIX AI PREMIUM активирован.\n"
+        f"📅 Действует до: {new_until.strftime('%d.%m.%Y')}\n"
+        f"📨 Лимит: {PREMIUM_LIMIT} запросов в день."
+    )
+
+
+@dp.message(Command("cancelpremium"))
+async def cancelpremium(message: Message):
+    await message.answer(
+        "ℹ️ Подписка NOVIX AI не продлевается автоматически.\n"
+        "После окончания срока Premium доступ прекратится."
+    )
 
 
 # =========================
-# ABOUT
+# О БОТЕ
 # =========================
 
-@router.message(lambda m: m.text == "ℹ️ О боте")
+@dp.message(Command("about"))
+@dp.message(F.text == "ℹ️ О боте")
 async def about(message: Message):
     await message.answer(
-        "🚀 NOVIX AI\n\n"
-        "Твой персональный искусственный интеллект.\n\n"
-        "🤖 Умный AI-чат\n"
-        "🔎 Поиск информации в интернете\n"
-        "📅 Актуальная дата и время\n"
-        "✍️ Помощь с текстами\n"
-        "💡 Генерация идей\n"
-        "💎 Premium-подписка"
+        "🤖 <b>NOVIX AI</b>\n\n"
+        "Твой персональный ИИ-помощник.\n\n"
+        "Возможности:\n"
+        "• Ответы на вопросы.\n"
+        "• Помощь с текстами и кодом.\n"
+        "• Поиск актуальной информации.\n"
+        "• Контекст диалога.\n"
+        "• Бесплатный тариф и Premium.\n\n"
+        "NOVIX AI постоянно развивается."
     )
 
 
 # =========================
-# AI CHAT BUTTON
+# AI-ЧАТ
 # =========================
 
-@router.message(lambda m: m.text == "🤖 AI-чат")
-async def ai_chat(message: Message):
+@dp.message(Command("chat"))
+@dp.message(F.text == "🤖 AI-чат")
+async def chat_start(message: Message):
+    histories[message.from_user.id] = []
+
     await message.answer(
-        "🤖 NOVIX AI CHAT\n\n"
-        "Я готов отвечать на твои вопросы!\n\n"
-        "🔎 Могу искать актуальную информацию "
-        "в интернете.\n\n"
-        "Просто напиши сообщение."
+        "🤖 <b>AI-чат NOVIX AI</b>\n\n"
+        "Напиши свой вопрос, и я постараюсь помочь.\n\n"
+        "Чтобы начать новый диалог, используй /newchat."
     )
 
 
-# =========================
-# AI CHAT
-# =========================
+@dp.message(Command("newchat"))
+async def newchat(message: Message):
+    histories[message.from_user.id] = []
 
-@router.message(lambda m: m.text and not m.text.startswith("/"))
-async def chat(message: Message):
-    user_id = message.from_user.id
-    user_text = message.text.strip()
+    await message.answer(
+        "🔄 История диалога очищена. Можем начать заново!"
+    )
 
-    if not user_text:
+
+@dp.message(F.text)
+async def ai_chat(message: Message):
+    text = message.text.strip()
+
+    if text.startswith("/"):
         return
 
-    if user_text in [
+    if text in [
         "🤖 AI-чат",
         "👤 Мой профиль",
         "💎 Premium",
@@ -706,127 +621,115 @@ async def chat(message: Message):
     ]:
         return
 
-    register_user(
+    user_id = message.from_user.id
+
+    user = get_user(
         user_id,
         message.from_user.username
     )
 
-    reset_daily_limit(user_id)
+    # Точную дату и время определяем в Python,
+    # не отправляя этот вопрос нейросети.
+    exact_answer = date_answer(text)
 
-    user = get_user(user_id)
+    if exact_answer:
+        await message.answer(exact_answer)
+        return
 
-    if get_remaining(user) <= 0:
+    if not can_use(user_id):
+        user = db.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+        if is_premium(user):
+            limit = PREMIUM_LIMIT
+        else:
+            limit = FREE_LIMIT
+
         await message.answer(
-            "⛔ Дневной лимит исчерпан!\n\n"
-            "💎 Оформи Premium, чтобы получить "
-            "до 300 запросов в день."
+            "⛔ <b>Дневной лимит исчерпан.</b>\n\n"
+            f"Твой лимит: {limit} запросов в день.\n"
+            "💎 Открыть Premium: /premium"
         )
         return
+
+    await bot.send_chat_action(
+        message.chat.id,
+        "typing"
+    )
+
+    search_results = ""
+
+    if needs_search(text):
+        await message.answer(
+            "🔎 Ищу актуальную информацию..."
+        )
+        search_results = await web_search(text)
 
     if user_id not in histories:
         histories[user_id] = []
 
-    await bot.send_chat_action(
-        chat_id=message.chat.id,
-        action=ChatAction.TYPING
-    )
+    history = histories[user_id]
+
+    history.append({
+        "role": "user",
+        "content": text
+    })
+
+    messages = [
+        {
+            "role": "system",
+            "content": get_system_prompt(search_results)
+        }
+    ] + history[-20:]
 
     try:
-        # Получаем актуальные результаты поиска
-        search_results = await web_search(user_text)
-
-        # Добавляем вопрос в историю
-        histories[user_id].append({
-            "role": "user",
-            "content": user_text
-        })
-
-        # Оставляем последние сообщения
-        histories[user_id] = histories[user_id][-20:]
-
-        # Создаём запрос к AI
         response = await ai.chat.completions.create(
             model=MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": get_system_prompt(search_results)
-                },
-                *histories[user_id]
-            ],
-            max_tokens=1600,
+            messages=messages,
             temperature=0.5
         )
 
         answer = response.choices[0].message.content
 
         if not answer:
-            raise RuntimeError("Пустой ответ AI")
+            answer = "Не удалось получить ответ. Попробуй ещё раз."
 
-        # Сохраняем ответ в историю
-        histories[user_id].append({
+        history.append({
             "role": "assistant",
             "content": answer
         })
 
-        histories[user_id] = histories[user_id][-20:]
+        histories[user_id] = history[-20:]
 
-        # Учитываем запрос
-        today = current_date()
+        count_request(user_id)
 
-        db.execute("""
-            UPDATE users
-            SET requests = requests + 1,
-                requests_today = requests_today + 1,
-                requests_date = ?
-            WHERE user_id = ?
-        """, (
-            today,
-            user_id
-        ))
-
-        db.commit()
-
-        # Добавляем ссылки на источники
-        sources = format_sources(search_results)
-
-        final_answer = answer + sources
-
-        # Telegram ограничивает длину сообщения
-        if len(final_answer) <= 4000:
-            await message.answer(final_answer)
+        if len(answer) > 4000:
+            for i in range(0, len(answer), 4000):
+                await message.answer(answer[i:i + 4000])
         else:
-            await message.answer(answer[:3900])
-
-            if sources:
-                await message.answer(sources[:3900])
+            await message.answer(answer)
 
     except Exception as e:
-        print("AI ERROR:", e)
+        print("AI ERROR:", repr(e))
 
-        if (
-            histories[user_id]
-            and histories[user_id][-1]["role"] == "user"
-        ):
-            histories[user_id].pop()
+        if history and history[-1]["role"] == "user":
+            history.pop()
 
         await message.answer(
-            "⚠️ NOVIX AI временно недоступен.\n\n"
+            "⚠️ Сейчас не удалось получить ответ от AI.\n\n"
             "Попробуй ещё раз немного позже."
         )
 
 
 # =========================
-# RUN
+# ЗАПУСК
 # =========================
 
 async def main():
-    dp.include_router(router)
-
-    print("NOVIX AI started successfully!")
-    print("AI MODEL:", MODEL)
-    print("WEB SEARCH: DDGS")
-    print("TIMEZONE: Asia/Almaty")
+    print("NOVIX AI запущен!")
+    print("Время сервера:", current_datetime())
 
     await dp.start_polling(bot)
 
