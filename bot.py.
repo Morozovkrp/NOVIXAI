@@ -1,0 +1,108 @@
+
+import asyncio
+import os
+import sqlite3
+
+from aiogram import Bot, Dispatcher, Router
+from aiogram.filters import CommandStart
+from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+
+TOKEN = os.getenv("BOT_TOKEN")
+
+if not TOKEN:
+    raise RuntimeError("Не найден BOT_TOKEN")
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+router = Router()
+
+db = sqlite3.connect("novix.db")
+db.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    requests INTEGER DEFAULT 0
+)
+""")
+db.commit()
+
+keyboard = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🤖 AI-чат")],
+        [
+            KeyboardButton(text="👤 Мой профиль"),
+            KeyboardButton(text="💎 Premium")
+        ],
+        [KeyboardButton(text="ℹ️ О боте")]
+    ],
+    resize_keyboard=True
+)
+
+
+@router.message(CommandStart())
+async def start(message: Message):
+    db.execute(
+        "INSERT OR IGNORE INTO users (user_id, username) VALUES (?, ?)",
+        (message.from_user.id, message.from_user.username)
+    )
+    db.commit()
+
+    await message.answer(
+        "🚀 Добро пожаловать в NOVIX AI!\n\n"
+        "Твой персональный AI-помощник.\n\n"
+        "Выбери нужный раздел в меню 👇",
+        reply_markup=keyboard
+    )
+
+
+@router.message(lambda m: m.text == "👤 Мой профиль")
+async def profile(message: Message):
+    user_id = message.from_user.id
+    user = db.execute(
+        "SELECT requests FROM users WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+
+    await message.answer(
+        f"👤 Твой профиль\n\n"
+        f"🆔 ID: {user_id}\n"
+        f"🤖 Запросов: {user[0] if user else 0}\n"
+        f"💎 Статус: Free"
+    )
+
+
+@router.message(lambda m: m.text == "💎 Premium")
+async def premium(message: Message):
+    await message.answer(
+        "💎 NOVIX AI PREMIUM\n\n"
+        "Расширенные возможности AI.\n"
+        "Больше запросов и дополнительные функции.\n\n"
+        "Скоро будет доступно!"
+    )
+
+
+@router.message(lambda m: m.text == "ℹ️ О боте")
+async def about(message: Message):
+    await message.answer(
+        "🚀 NOVIX AI\n"
+        "Твой персональный искусственный интеллект.\n\n"
+        "Разработано для удобства и продуктивности."
+    )
+
+
+@router.message(lambda m: m.text == "🤖 AI-чат")
+async def ai_chat(message: Message):
+    await message.answer(
+        "🤖 AI-чат NOVIX AI\n\n"
+        "Подключение искусственного интеллекта "
+        "будет добавлено следующим этапом."
+    )
+
+
+async def main():
+    dp.include_router(router)
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
