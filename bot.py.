@@ -23,13 +23,23 @@ from openai import AsyncOpenAI
 # =========================
 
 TOKEN = os.getenv("BOT_TOKEN")
-OPENAI_KEY = os.getenv("OPENAI_API_KEY")
+OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY")
 
-if not TOKEN or not OPENAI_KEY:
-    raise RuntimeError("BOT_TOKEN или OPENAI_API_KEY не найдены")
+if not TOKEN or not OPENROUTER_KEY:
+    raise RuntimeError(
+        "BOT_TOKEN или OPENROUTER_API_KEY не найдены"
+    )
 
 bot = Bot(token=TOKEN)
-ai = AsyncOpenAI(api_key=OPENAI_KEY)
+
+ai = AsyncOpenAI(
+    api_key=OPENROUTER_KEY,
+    base_url="https://openrouter.ai/api/v1",
+    default_headers={
+        "HTTP-Referer": "https://openrouter.ai/",
+        "X-Title": "NOVIX AI"
+    }
+)
 
 dp = Dispatcher()
 router = Router()
@@ -38,6 +48,8 @@ PRICE = 199
 MONTH = 2592000
 FREE_LIMIT = 10
 PREMIUM_LIMIT = 300
+
+MODEL = "openrouter/free"
 
 # =========================
 # DATABASE
@@ -124,6 +136,12 @@ def register_user(user_id, username):
         INSERT OR IGNORE INTO users (user_id, username)
         VALUES (?, ?)
     """, (user_id, username))
+
+    db.execute("""
+        UPDATE users SET username = ?
+        WHERE user_id = ?
+    """, (username, user_id))
+
     db.commit()
 
 
@@ -144,7 +162,8 @@ def reset_daily_limit(user_id):
     db.execute("""
         UPDATE users
         SET requests_today = 0, requests_date = ?
-        WHERE user_id = ? AND requests_date != ?
+        WHERE user_id = ?
+        AND requests_date != ?
     """, (today, user_id, today))
 
     db.commit()
@@ -187,10 +206,7 @@ async def profile(message: Message):
 
     premium = is_premium(user)
     limit = PREMIUM_LIMIT if premium else FREE_LIMIT
-
     status = "💎 PREMIUM" if premium else "FREE"
-
-    remaining = get_remaining(user)
 
     await message.answer(
         "👤 МОЙ ПРОФИЛЬ\n\n"
@@ -198,7 +214,7 @@ async def profile(message: Message):
         f"💎 Подписка: {status}\n"
         f"🤖 Всего запросов: {user['requests']}\n"
         f"📊 Сегодня: {user['requests_today']}/{limit}\n"
-        f"⚡ Осталось: {remaining}"
+        f"⚡ Осталось: {get_remaining(user)}"
     )
 
 
@@ -463,9 +479,9 @@ async def ai_chat(message: Message):
 @router.message(lambda m: m.text and not m.text.startswith("/"))
 async def chat(message: Message):
     user_id = message.from_user.id
-    text = message.text.strip()
+    user_text = message.text.strip()
 
-    if text in [
+    if user_text in [
         "🤖 AI-чат",
         "👤 Мой профиль",
         "💎 Premium",
@@ -473,16 +489,15 @@ async def chat(message: Message):
     ]:
         return
 
-    if not text:
+    if not user_text:
         return
 
     register_user(user_id, message.from_user.username)
     reset_daily_limit(user_id)
 
     user = get_user(user_id)
-    remaining = get_remaining(user)
 
-    if remaining <= 0:
+    if get_remaining(user) <= 0:
         await message.answer(
             "⛔ Дневной лимит исчерпан!\n\n"
             "💎 Оформи Premium, чтобы получить "
@@ -495,7 +510,7 @@ async def chat(message: Message):
 
     histories[user_id].append({
         "role": "user",
-        "content": text
+        "content": user_text
     })
 
     histories[user_id] = histories[user_id][-20:]
@@ -507,7 +522,7 @@ async def chat(message: Message):
         )
 
         response = await ai.chat.completions.create(
-            model="gpt-4.1-mini",
+            model=MODEL,
             messages=[
                 {
                     "role": "system",
